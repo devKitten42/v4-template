@@ -1,31 +1,28 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.20;
+pragma solidity ^0.8.26;
 
-import "forge-std/Script.sol";
-import "forge-std/console.sol";
-import {IPoolManager} from "v4-core/src/interfaces/IPoolManager.sol";
-import {PoolKey} from "v4-core/src/types/PoolKey.sol";
-import {CurrencyLibrary, Currency} from "v4-core/src/types/Currency.sol";
-import {IPositionManager} from "v4-periphery/src/interfaces/IPositionManager.sol";
-import {LiquidityAmounts} from "v4-core/test/utils/LiquidityAmounts.sol";
-import {TickMath} from "v4-core/src/libraries/TickMath.sol";
-import {StateLibrary} from "v4-core/src/libraries/StateLibrary.sol";
+import {console2} from "forge-std/Script.sol";
+import {IERC20} from "forge-std/interfaces/IERC20.sol";
 
-import {EasyPosm} from "../test/utils/EasyPosm.sol";
-import {Constants} from "./base/Constants.sol";
-import {Config} from "./base/Config.sol";
+import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
+import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
+import {CurrencyLibrary, Currency} from "@uniswap/v4-core/src/types/Currency.sol";
+import {Actions} from "@uniswap/v4-periphery/src/libraries/Actions.sol";
+import {LiquidityAmounts} from "@uniswap/v4-core/test/utils/LiquidityAmounts.sol";
+import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
+import {StateLibrary} from "@uniswap/v4-core/src/libraries/StateLibrary.sol";
 
-contract AddLiquidityScript is Script, Constants, Config {
+import {BaseScript} from "./base/BaseScript.sol";
+import {LiquidityHelpers} from "./base/LiquidityHelpers.sol";
+
+contract AddLiquidityScript is BaseScript, LiquidityHelpers {
     using CurrencyLibrary for Currency;
-    using EasyPosm for IPositionManager;
     using StateLibrary for IPoolManager;
 
     /////////////////////////////////////
-    // --- Parameters to Configure --- //
+    // --- Configure These ---
     /////////////////////////////////////
 
-    // --- pool configuration --- //
-    // fees paid by swappers that accrue to liquidity providers
     uint24 lpFee = 3000; // 0.30%
     int24 tickSpacing = 60;
 
@@ -33,21 +30,27 @@ contract AddLiquidityScript is Script, Constants, Config {
     uint256 public token0Amount = 1e18;
     uint256 public token1Amount = 1e18;
 
-    // range of the position
-    int24 tickLower = -600; // must be a multiple of tickSpacing
-    int24 tickUpper = 600;
     /////////////////////////////////////
 
+    int24 tickLower;
+    int24 tickUpper;
+
     function run() external {
-        PoolKey memory pool = PoolKey({
+        PoolKey memory poolKey = PoolKey({
             currency0: currency0,
             currency1: currency1,
             fee: lpFee,
             tickSpacing: tickSpacing,
             hooks: hookContract
         });
+        bytes memory hookData = new bytes(0);
 
-        (uint160 sqrtPriceX96,,,) = POOLMANAGER.getSlot0(pool.toId());
+        (uint160 sqrtPriceX96,,,) = poolManager.getSlot0(poolKey.toId());
+
+        int24 currentTick = TickMath.getTickAtSqrtPrice(sqrtPriceX96);
+
+        tickLower = ((currentTick - 1000 * tickSpacing) / tickSpacing) * tickSpacing;
+        tickUpper = ((currentTick + 1000 * tickSpacing) / tickSpacing) * tickSpacing;
 
         // Converts token amounts to liquidity units
         uint128 liquidity = LiquidityAmounts.getLiquidityForAmounts(
@@ -62,27 +65,26 @@ contract AddLiquidityScript is Script, Constants, Config {
         uint256 amount0Max = token0Amount + 1 wei;
         uint256 amount1Max = token1Amount + 1 wei;
 
-        bytes memory hookData = new bytes(0);
+        (bytes memory actions, bytes[] memory mintParams) = _mintLiquidityParams(
+            poolKey, tickLower, tickUpper, liquidity, amount0Max, amount1Max, deployerAddress, hookData
+        );
+
+        // multicall parameters
+        bytes[] memory params = new bytes[](1);
+
+        // Mint Liquidity
+        params[0] = abi.encodeWithSelector(
+            positionManager.modifyLiquidities.selector, abi.encode(actions, mintParams), block.timestamp + 60
+        );
+
+        // If the pool is an ETH pair, native tokens are to be transferred
+        uint256 valueToPass = currency0.isAddressZero() ? amount0Max : 0;
 
         vm.startBroadcast();
         tokenApprovals();
-        vm.stopBroadcast();
 
-        vm.startBroadcast();
-        IPositionManager(address(posm)).mint(
-            pool, tickLower, tickUpper, liquidity, amount0Max, amount1Max, msg.sender, block.timestamp + 60, hookData
-        );
+        // Add liquidity to existing pool
+        positionManager.multicall{value: valueToPass}(params);
         vm.stopBroadcast();
-    }
-
-    function tokenApprovals() public {
-        if (!currency0.isAddressZero()) {
-            token0.approve(address(PERMIT2), type(uint256).max);
-            PERMIT2.approve(address(token0), address(posm), type(uint160).max, type(uint48).max);
-        }
-        if (!currency1.isAddressZero()) {
-            token1.approve(address(PERMIT2), type(uint256).max);
-            PERMIT2.approve(address(token1), address(posm), type(uint160).max, type(uint48).max);
-        }
     }
 }
